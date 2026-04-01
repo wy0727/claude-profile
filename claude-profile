@@ -1,0 +1,500 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CLAUDE_HOME="${CLAUDE_HOME:-$HOME/.claude}"
+PROFILES_DIR="${CLAUDE_HOME}/profiles"
+ACTIVE_FILE="${CLAUDE_HOME}/active_profile"
+CURRENT_SETTINGS_LINK="${CLAUDE_HOME}/settings.json"
+EDITOR_CMD="${EDITOR:-vi}"
+
+ensure_dirs() {
+  mkdir -p "${PROFILES_DIR}"
+  mkdir -p "$(dirname "${CURRENT_SETTINGS_LINK}")"
+}
+
+profile_dir() {
+  printf '%s\n' "${PROFILES_DIR}/$1"
+}
+
+profile_exists() {
+  [[ -d "$(profile_dir "$1")" ]]
+}
+
+profile_settings() {
+  printf '%s\n' "$(profile_dir "$1")/settings.json"
+}
+
+profile_env() {
+  printf '%s\n' "$(profile_dir "$1")/env.sh"
+}
+
+profile_desc() {
+  printf '%s\n' "$(profile_dir "$1")/description.txt"
+}
+
+current_profile() {
+  if [[ -f "${ACTIVE_FILE}" ]]; then
+    cat "${ACTIVE_FILE}"
+  else
+    echo "default"
+  fi
+}
+
+is_valid_profile_name() {
+  local name="$1"
+  [[ "${name}" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+list_profiles() {
+  ensure_dirs
+  find "${PROFILES_DIR}" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort
+}
+
+require_profile() {
+  local profile="$1"
+  if ! profile_exists "${profile}"; then
+    echo "Profile not found: ${profile}" >&2
+    exit 1
+  fi
+}
+
+require_profile_complete() {
+  local profile="$1"
+  require_profile "${profile}"
+  if [[ ! -f "$(profile_settings "${profile}")" ]]; then
+    echo "Profile missing settings.json: ${profile}" >&2
+    exit 1
+  fi
+  if [[ ! -f "$(profile_env "${profile}")" ]]; then
+    echo "Profile missing env.sh: ${profile}" >&2
+    exit 1
+  fi
+}
+
+clear_claude_env() {
+  unset ANTHROPIC_API_KEY || true
+  unset ANTHROPIC_AUTH_TOKEN || true
+  unset ANTHROPIC_BASE_URL || true
+  unset ANTHROPIC_BEDROCK_BASE_URL || true
+  unset ANTHROPIC_BETAS || true
+  unset ANTHROPIC_CUSTOM_HEADERS || true
+  unset ANTHROPIC_CUSTOM_MODEL || true
+  unset ANTHROPIC_SMALL_FAST_MODEL || true
+  unset ANTHROPIC_CUSTOM_MODEL_OPTION || true
+  unset ANTHROPIC_CUSTOM_MODEL_OPTION_NAME || true
+  unset ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION || true
+  unset CLAUDE_CODE_USE_BEDROCK || true
+  unset CLAUDE_CODE_USE_VERTEX || true
+  unset AWS_REGION || true
+  unset AWS_DEFAULT_REGION || true
+  unset GOOGLE_CLOUD_PROJECT || true
+  unset CLOUD_ML_REGION || true
+  unset VERTEX_REGION || true
+}
+
+write_active_profile() {
+  printf '%s\n' "$1" > "${ACTIVE_FILE}"
+}
+
+link_settings() {
+  local profile="$1"
+  ln -sfn "$(profile_settings "${profile}")" "${CURRENT_SETTINGS_LINK}"
+}
+
+write_default_settings() {
+  local target="$1"
+  cat > "${target}" <<'JSON'
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "env": {},
+  "permissions": {
+    "allow": [
+      "Bash(git status)",
+      "Bash(ls *)"
+    ],
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.*)"
+    ]
+  }
+}
+JSON
+}
+
+write_default_env() {
+  local target="$1"
+  cat > "${target}" <<'ENVFILE'
+#!/usr/bin/env bash
+# Profile-specific environment variables
+# Example:
+# export ANTHROPIC_API_KEY="your-key"
+# export ANTHROPIC_BASE_URL="https://your-proxy.example.com"
+# export ANTHROPIC_AUTH_TOKEN="your-token"
+
+unset ANTHROPIC_API_KEY
+unset ANTHROPIC_AUTH_TOKEN
+unset ANTHROPIC_BASE_URL
+unset ANTHROPIC_CUSTOM_MODEL_OPTION
+unset ANTHROPIC_CUSTOM_MODEL_OPTION_NAME
+unset ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION
+ENVFILE
+  chmod +x "${target}"
+}
+
+create_profile() {
+  local profile="$1"
+  local dir
+  dir="$(profile_dir "${profile}")"
+
+  is_valid_profile_name "${profile}" || {
+    echo "Invalid profile name. Allowed: letters, numbers, dot, underscore, hyphen." >&2
+    exit 1
+  }
+
+  if profile_exists "${profile}"; then
+    echo "Profile already exists, skipping: ${profile}"
+    return 0
+  fi
+
+  mkdir -p "${dir}"
+  write_default_settings "${dir}/settings.json"
+  write_default_env "${dir}/env.sh"
+  printf '%s\n' "profile: ${profile}" > "${dir}/description.txt"
+
+  echo "Created profile: ${profile}"
+}
+
+clone_profile() {
+  local src="$1"
+  local dst="$2"
+
+  require_profile_complete "${src}"
+
+  is_valid_profile_name "${dst}" || {
+    echo "Invalid destination profile name." >&2
+    exit 1
+  }
+
+  if profile_exists "${dst}"; then
+    echo "Destination profile already exists: ${dst}" >&2
+    exit 1
+  fi
+
+  cp -R "$(profile_dir "${src}")" "$(profile_dir "${dst}")"
+
+  if [[ -f "$(profile_desc "${dst}")" ]]; then
+    {
+      echo "cloned from: ${src}"
+      echo
+      cat "$(profile_desc "${dst}")"
+    } > "$(profile_desc "${dst}").tmp"
+    mv "$(profile_desc "${dst}").tmp" "$(profile_desc "${dst}")"
+  fi
+
+  echo "Cloned profile: ${src} -> ${dst}"
+}
+
+rename_profile() {
+  local old="$1"
+  local new="$2"
+  local active
+
+  require_profile "${old}"
+
+  [[ "${old}" != "default" ]] || {
+    echo "Renaming default is not allowed." >&2
+    exit 1
+  }
+
+  is_valid_profile_name "${new}" || {
+    echo "Invalid new profile name." >&2
+    exit 1
+  }
+
+  if profile_exists "${new}"; then
+    echo "Target profile already exists: ${new}" >&2
+    exit 1
+  fi
+
+  active="$(current_profile)"
+  mv "$(profile_dir "${old}")" "$(profile_dir "${new}")"
+
+  if [[ "${active}" == "${old}" ]]; then
+    link_settings "${new}"
+    write_active_profile "${new}"
+  fi
+
+  echo "Renamed profile: ${old} -> ${new}"
+}
+
+init_defaults() {
+  ensure_dirs
+
+  create_profile "default"
+  create_profile "work"
+  create_profile "personal"
+
+  [[ -f "${ACTIVE_FILE}" ]] || write_active_profile "default"
+  [[ -e "${CURRENT_SETTINGS_LINK}" ]] || link_settings "$(current_profile)"
+
+  echo "Initialization complete"
+}
+
+use_profile() {
+  local profile="$1"
+  require_profile_complete "${profile}"
+  link_settings "${profile}"
+  write_active_profile "${profile}"
+  echo "Switched to profile: ${profile}"
+  echo "settings -> $(profile_settings "${profile}")"
+}
+
+edit_profile() {
+  local profile="$1"
+  local target="${2:-settings}"
+  require_profile "${profile}"
+
+  case "${target}" in
+    settings)
+      [[ -f "$(profile_settings "${profile}")" ]] || write_default_settings "$(profile_settings "${profile}")"
+      "${EDITOR_CMD}" "$(profile_settings "${profile}")"
+      ;;
+    env)
+      [[ -f "$(profile_env "${profile}")" ]] || write_default_env "$(profile_env "${profile}")"
+      "${EDITOR_CMD}" "$(profile_env "${profile}")"
+      ;;
+    desc|description)
+      touch "$(profile_desc "${profile}")"
+      "${EDITOR_CMD}" "$(profile_desc "${profile}")"
+      ;;
+    *)
+      echo "edit supports only: settings | env | desc" >&2
+      exit 1
+      ;;
+  esac
+}
+
+delete_profile() {
+  local profile="$1"
+  local active
+  active="$(current_profile)"
+
+  [[ "${profile}" != "default" ]] || {
+    echo "default profile cannot be deleted" >&2
+    exit 1
+  }
+
+  require_profile "${profile}"
+  rm -rf "$(profile_dir "${profile}")"
+
+  if [[ "${active}" == "${profile}" ]]; then
+    use_profile "default" >/dev/null
+    echo "Current profile fell back to default"
+  fi
+
+  echo "Deleted profile: ${profile}"
+}
+
+show_profile_paths() {
+  local profile="$1"
+  require_profile "${profile}"
+  echo "profile: ${profile}"
+  echo "dir:      $(profile_dir "${profile}")"
+  echo "settings: $(profile_settings "${profile}")"
+  echo "env:      $(profile_env "${profile}")"
+  echo "desc:     $(profile_desc "${profile}")"
+}
+
+show_profile() {
+  local profile="$1"
+  require_profile "${profile}"
+
+  echo "profile: ${profile}"
+  if [[ "${profile}" == "$(current_profile)" ]]; then
+    echo "active: yes"
+  else
+    echo "active: no"
+  fi
+
+  if [[ -f "$(profile_desc "${profile}")" ]]; then
+    echo "description:"
+    sed 's/^/  /' "$(profile_desc "${profile}")"
+  fi
+
+  echo "files:"
+  [[ -f "$(profile_settings "${profile}")" ]] && echo "  settings.json: ok" || echo "  settings.json: missing"
+  [[ -f "$(profile_env "${profile}")" ]] && echo "  env.sh:        ok" || echo "  env.sh:        missing"
+}
+
+describe_profile() {
+  local profile="$1"
+  shift || true
+  require_profile "${profile}"
+
+  if [[ $# -eq 0 ]]; then
+    if [[ -f "$(profile_desc "${profile}")" ]]; then
+      cat "$(profile_desc "${profile}")"
+    fi
+    return 0
+  fi
+
+  printf '%s\n' "$*" > "$(profile_desc "${profile}")"
+  echo "Updated description: ${profile}"
+}
+
+validate_one() {
+  local profile="$1"
+  local ok=1
+
+  printf '[%s]\n' "${profile}"
+
+  if ! profile_exists "${profile}"; then
+    echo "  x directory missing"
+    return 1
+  fi
+
+  if [[ -f "$(profile_settings "${profile}")" ]]; then
+    echo "  ok settings.json"
+  else
+    echo "  x missing settings.json"
+    ok=0
+  fi
+
+  if [[ -f "$(profile_env "${profile}")" ]]; then
+    echo "  ok env.sh"
+    if head -n 1 "$(profile_env "${profile}")" | grep -q '^#!/usr/bin/env bash'; then
+      echo "  ok env.sh shebang"
+    else
+      echo "  ! env.sh should start with #!/usr/bin/env bash"
+    fi
+  else
+    echo "  x missing env.sh"
+    ok=0
+  fi
+
+  if [[ -f "$(profile_env "${profile}")" ]] && [[ ! -x "$(profile_env "${profile}")" ]]; then
+    echo "  ! env.sh is not executable, recommend: chmod +x"
+  fi
+
+  if [[ -f "$(profile_desc "${profile}")" ]]; then
+    echo "  ok description.txt"
+  else
+    echo "  ! missing description.txt"
+  fi
+
+  if [[ "${ok}" -eq 1 ]]; then
+    echo "  result: PASS"
+    return 0
+  else
+    echo "  result: FAIL"
+    return 1
+  fi
+}
+
+validate_profiles() {
+  local rc=0
+
+  if [[ $# -ge 1 ]]; then
+    validate_one "$1" || rc=1
+    return "${rc}"
+  fi
+
+  while IFS= read -r p; do
+    [[ -n "${p}" ]] || continue
+    validate_one "${p}" || rc=1
+  done < <(list_profiles)
+
+  return "${rc}"
+}
+
+exec_with_profile() {
+  local profile="$1"
+  shift || true
+
+  require_profile_complete "${profile}"
+
+  if [[ "${1:-}" == "--" ]]; then
+    shift
+  fi
+
+  if [[ $# -eq 0 ]]; then
+    set -- claude
+  fi
+
+  link_settings "${profile}"
+  write_active_profile "${profile}"
+
+  clear_claude_env
+
+  if [[ -f "$(profile_env "${profile}")" ]]; then
+    # shellcheck disable=SC1090
+    source "$(profile_env "${profile}")"
+  fi
+
+  exec "$@"
+}
+
+print_env() {
+  local profile="$1"
+  require_profile_complete "${profile}"
+  cat "$(profile_env "${profile}")"
+}
+
+usage() {
+  cat <<'HELP'
+Usage:
+  claude-profile init
+  claude-profile list
+  claude-profile current
+  claude-profile create <profile>
+  claude-profile clone <src> <dst>
+  claude-profile rename <old> <new>
+  claude-profile delete <profile>
+  claude-profile use <profile>
+  claude-profile exec <profile> [--] [command...]
+  claude-profile edit <profile> [settings|env|desc]
+  claude-profile describe <profile> [text...]
+  claude-profile show <profile>
+  claude-profile validate [profile]
+  claude-profile path <profile>
+  claude-profile print-env <profile>
+  claude-profile help
+HELP
+}
+
+main() {
+  ensure_dirs
+
+  local cmd="${1:-help}"
+  case "${cmd}" in
+    init) init_defaults ;;
+    list) list_profiles ;;
+    current) current_profile ;;
+    create) [[ $# -ge 2 ]] || { usage; exit 1; }; create_profile "$2" ;;
+    clone) [[ $# -ge 3 ]] || { usage; exit 1; }; clone_profile "$2" "$3" ;;
+    rename) [[ $# -ge 3 ]] || { usage; exit 1; }; rename_profile "$2" "$3" ;;
+    delete) [[ $# -ge 2 ]] || { usage; exit 1; }; delete_profile "$2" ;;
+    use) [[ $# -ge 2 ]] || { usage; exit 1; }; use_profile "$2" ;;
+    exec) [[ $# -ge 2 ]] || { usage; exit 1; }; shift; exec_with_profile "$@" ;;
+    edit) [[ $# -ge 2 ]] || { usage; exit 1; }; edit_profile "$2" "${3:-settings}" ;;
+    describe) [[ $# -ge 2 ]] || { usage; exit 1; }; shift; describe_profile "$@" ;;
+    show) [[ $# -ge 2 ]] || { usage; exit 1; }; show_profile "$2" ;;
+    validate)
+      if [[ $# -ge 2 ]]; then
+        validate_profiles "$2"
+      else
+        validate_profiles
+      fi
+      ;;
+    path) [[ $# -ge 2 ]] || { usage; exit 1; }; show_profile_paths "$2" ;;
+    print-env) [[ $# -ge 2 ]] || { usage; exit 1; }; print_env "$2" ;;
+    help|-h|--help) usage ;;
+    *)
+      echo "Unknown command: ${cmd}" >&2
+      usage
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"

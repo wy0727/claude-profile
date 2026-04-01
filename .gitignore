@@ -1,0 +1,19 @@
+# macOS
+.DS_Store
+
+# editors
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# logs
+*.log
+
+# local test artifacts
+tmp/
+dist/
+
+# shell backup files
+*.bak
+*.bak.*
